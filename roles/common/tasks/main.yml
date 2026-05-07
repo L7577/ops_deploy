@@ -1,0 +1,86 @@
+---
+# common — 基础环境准备（系统级）
+# Layer 1: 在所有节点上执行，只做「无论跑什么服务都需要」的事
+# 各服务的专属资源检查 → 由各服务角色自己负责
+
+# ============================================================
+# 📋 预检查 — 操作系统 & Ansible 版本
+# ============================================================
+- name: "【预检查】操作系统兼容性"
+  fail:
+    msg: "❌ 仅支持 Debian 系 (Ubuntu/Debian)，当前: {{ ansible_os_family }}"
+  when: ansible_os_family not in ['Debian']
+  tags: [preflight]
+
+- name: "【预检查】Ansible 版本"
+  assert:
+    that: ansible_version.full is version('2.9', '>=')
+    fail_msg: "❌ Ansible {{ ansible_version.full }} < 2.9，请升级 Ansible"
+  tags: [preflight]
+
+- name: "【预检查】系统信息"
+  debug:
+    msg:
+      - "═══════════════════════════════════════"
+      - "  节点: {{ inventory_hostname }}"
+      - "  OS:   {{ ansible_os_family }} {{ ansible_distribution_version }}"
+      - "  CPU:  {{ ansible_processor_cores }} 核"
+      - "  内存: {{ ansible_memtotal_mb | int // 1024 }}GB"
+      - "  Ansible: {{ ansible_version.full }}"
+      - "═══════════════════════════════════════"
+  tags: [preflight]
+
+# ============================================================
+# 🔧 基础环境配置
+# ============================================================
+- name: 创建数据根目录
+  file:
+    path: "{{ data_root }}"
+    state: directory
+    mode: "0755"
+
+- name: 检测并安装缺失的系统包
+  block:
+    - name: 收集已安装包信息
+      package_facts:
+        manager: apt
+
+    - name: 安装缺失包
+      apt:
+        name: "{{ item }}"
+        state: present
+        update_cache: yes
+        cache_valid_time: 86400
+      loop:
+        - curl
+        - wget
+        - git
+        - vim
+        - jq
+        - ca-certificates
+        - gnupg
+        - lsb-release
+        - net-tools
+        - logrotate
+        - python3-pip
+        - python3-venv
+      when: item not in ansible_facts.packages
+
+- name: 创建 Ansible fact 缓存目录
+  file:
+    path: /tmp/ansible_cache
+    state: directory
+    mode: "0755"
+
+- name: 配置 logrotate 清理容器日志
+  copy:
+    dest: /etc/logrotate.d/docker-containers
+    content: |
+      /var/lib/docker/containers/*/*.log {
+          rotate {{ logrotate_days }}
+          daily
+          compress
+          missingok
+          delaycompress
+          copytruncate
+      }

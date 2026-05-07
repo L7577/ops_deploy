@@ -1,0 +1,183 @@
+---
+# registry — 私有 Docker Registry 部署
+# 该角色在 registry_group 上执行
+# 部署前检查本节点资源是否满足 Registry 需求
+
+# ============================================================
+# 📋 预检查 — 节点资源 + 端口 + 镜像
+# ============================================================
+- name: "【预检查】Registry 节点资源检查"
+  assert:
+    that:
+      - ansible_processor_cores | int >= 1
+      - ansible_memtotal_mb | int >= 1024
+      - ( (ansible_mounts | selectattr('mount', 'equalto', '/') | map(attribute='size_available') | first | default(0) | int // 1024 // 1024 // 1024) ) | int >= 50
+    fail_msg: |
+      ❌ Registry 节点资源不足（最低要求: 1核/1GB RAM/50GB磁盘）
+      当前: {{ ansible_processor_cores }}核 / {{ ansible_memtotal_mb | int // 1024 }}GB / 磁盘不足50GB
+  tags: [preflight, registry]
+
+- name: "【预检查】Registry 端口可用性"
+  shell: "ss -tlnp 2>/dev/null | grep -q ':{{ registry.port }} ' && echo 'occupied' || echo 'free'"
+  register: reg_port_check
+  changed_when: false
+  tags: [preflight, registry]
+
+- name: "【预检查】Registry 端口冲突告警"
+  fail:
+    msg: "❌ Registry 端口 {{ registry.port }} 被占用，请先停止占用服务"
+  when: reg_port_check.stdout == 'occupied'
+  tags: [preflight, registry]
+
+- name: "【预检查】Registry 镜像是否存在"
+  docker_image_info:
+    name: "{{ registry.image }}"
+  register: reg_image_check
+  ignore_errors: yes
+  tags: [preflight, registry]
+
+- name: "【预检查】Registry 镜像状态"
+  debug:
+    msg: "  Registry 镜像 {{ registry.image }}: {{ '✅ 已存在' if reg_image_check.images | default([]) | length > 0 else '🔧 需要拉取' }}"
+  tags: [preflight, registry]
+
+# ============================================================
+# 🔧 Registry 容器部署
+# ============================================================
+- name: 创建 Registry 数据目录
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ registry.volume }}"
+    - "{{ registry.volume }}/auth"
+
+- name: 检查 Registry 容器状态
+  docker_container_info:
+    name: "{{ registry.container_name }}"
+  register: reg_container
+  ignore_errors: yes
+
+- block:
+    - name: 拉取 Registry 镜像
+      docker_image:
+        name: "{{ registry.image }}"
+        source: pull
+        state: present
+
+    - name: 拉取 httpd 镜像（用于生成 htpasswd）
+      docker_image:
+        name: httpd:alpine
+        source: pull
+        state: present
+
+    - name: 创建 htpasswd 文件
+      command: >
+        docker run --rm --entrypoint htpasswd httpd:alpine
+        -Bbn {{ registry.auth_username }} {{ registry.auth_password }}
+        > {{ registry.volume }}/auth/htpasswd
+      args:
+        creates: "{{ registry.volume }}/auth/htpasswd"
+
+    - name: 启动 Docker Registry 容器
+      docker_container:
+        name: "{{ registry.container_name }}"
+        image: "{{ registry.image }}"
+        state: started
+        restart_policy: always
+        networks:
+          - name: "{{ docker_network_name }}"
+        ports:
+          - "{{ registry.port }}:5000"
+        env:
+          REGISTRY_AUTH: htpasswd
+          REGISTRY_AUTH_HTPASSWD_REALM: "Registry Realm"
+          REGISTRY_AUTH_HTPASSWD_PATH: /auth/htpasswd
+          REGISTRY_HTTP_SECRET: "{{ registry.http_secret }}"
+          REGISTRY_STORAGE_DELETE_ENABLED: "true"
+          REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY: /data
+        volumes:
+          - "{{ registry.volume }}/data:/data"
+          - "{{ registry.volume }}/auth:/auth"
+  when: not reg_container.exists | default(false)
+
+# ============================================================
+# 🔧 Docker 配置 Registry 信任
+# 如果 Registry 在同节点上运行，需配置 insecure-registries
+# ============================================================
+- name: 配置 Docker 信任当前节点的 Registry
+  block:
+    - name: 获取当前节点 IP
+      set_fact:
+        reg_insecure_registries:
+          - "localhost:{{ registry.port }}"
+          - "127.0.0.1:{{ registry.port }}"
+          - "{{ ansible_default_ipv4.address }}:{{ registry.port }}"
+
+    - name: 读取现有 daemon.json
+      slurp:
+        path: /etc/docker/daemon.json
+      register: daemon_content
+      failed_when: false
+
+    - name: 解析现有配置
+      set_fact:
+        daemon_existing: "{{ (daemon_content.content | b64decode | from_json) if (daemon_content.content is defined and daemon_content.content | trim | length > 0) else {} }}"
+      failed_when: false
+
+    - name: 计算合并后的 insecure-registries
+      set_fact:
+        daemon_merged_registries: "{{ (daemon_existing.get('insecure-registries', []) + reg_insecure_registries) | unique | sort }}"
+
+    - name: 组装最终配置
+      set_fact:
+        daemon_config: "{{ daemon_existing | combine({'insecure-registries': daemon_merged_registries}, recursive=True) }}"
+
+    - name: 补充默认 log 配置（仅当用户未配置时）
+      set_fact:
+        daemon_config: "{{ daemon_config | combine({'log-driver': 'json-file', 'log-opts': {'max-size': '10m', 'max-file': '3'}}, recursive=True) }}"
+      when: daemon_config.get('log-driver') is not defined
+  rescue:
+    - name: daemon.json 不存在或格式错误，创建全新的配置
+      set_fact:
+        daemon_config:
+          insecure-registries: "{{ reg_insecure_registries }}"
+          log-driver: json-file
+          log-opts:
+            max-size: "10m"
+            max-file: "3"
+
+- name: 写入合并后的 daemon.json
+  copy:
+    dest: /etc/docker/daemon.json
+    content: "{{ daemon_config | to_nice_json(indent=2) }}"
+  register: daemon_updated
+
+# 注：不使用 notify handler（handler 在 docker 角色中，跨角色不可用）
+# 直接调用 systemd 重启 Docker，使 daemon.json 配置生效
+# ⚠️ 此操作会导致本节点上的所有容器短暂中断，但 daemon.json 变更必须重启 Docker
+#    在单机部署时，registry 角色会最后执行（阶段5），此时 GitLab/PostgreSQL 等正在运行
+#    重启后所有容器将由 Docker 自动恢复（restart_policy: always）
+- name: 重启 Docker 使配置生效
+  systemd:
+    name: docker
+    state: restarted
+    daemon_reload: yes
+  when: daemon_updated.changed
+
+# ============================================================
+# ✅ 健康检查 — Registry API
+# ============================================================
+- name: "【健康检查】验证 Registry API"
+  uri:
+    url: "http://localhost:{{ registry.port }}/v2/"
+    method: GET
+    status_code: [200, 401]
+  register: reg_health
+  changed_when: false
+
+- name: "【健康检查】Registry 结果"
+  debug:
+    msg: "  ✅ Registry 运行正常 (http://localhost:{{ registry.port }})"
+  when: reg_health.status is defined

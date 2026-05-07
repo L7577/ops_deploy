@@ -1,0 +1,68 @@
+---
+# ==================================================================
+# site.yml — DevOps Stack 自动部署主入口
+# 一键部署：ansible-playbook site.yml
+# 分步部署：ansible-playbook site.yml --tags <tag>
+# 所有配置均在 group_vars/all.yml 中，直接修改即可
+#
+# 主机分组说明（见 inventory.yml）：
+#   单机部署：所有组都指向同一台机器（默认）
+#   多机部署：各组可指向不同机器，实现服务分离部署
+# ==================================================================
+
+# ============================================================
+# Layer 1: 系统基础层 — 所有节点通用的基础环境
+# 只做「无论跑什么服务都需要」的事
+# ============================================================
+- name: "【阶段 1/7】基础环境配置"
+  hosts: all
+  gather_facts: yes
+  roles:
+    - role: common
+      tags: [always, common]
+
+- name: "【阶段 2/7】Docker 引擎安装"
+  hosts: all
+  gather_facts: yes
+  roles:
+    - role: docker
+      tags: [docker]
+
+# ============================================================
+# Layer 2: 服务专属层 — 各组独立部署，自含预检查
+# 每个角色在部署前会检查节点资源是否满足该服务需求
+# ============================================================
+- name: "【阶段 3/7】PostgreSQL 数据库"
+  hosts: postgres_group
+  gather_facts: yes
+  roles:
+    - role: postgres
+      tags: [postgres]
+
+- name: "【阶段 4/7】GitLab 代码仓库"
+  hosts: gitlab_group
+  gather_facts: yes
+  roles:
+    - role: gitlab
+      tags: [gitlab]
+
+- name: "【阶段 5/7】私有 Docker Registry"
+  hosts: registry_group
+  gather_facts: yes
+  roles:
+    - role: registry
+      tags: [registry]
+
+- name: "【阶段 6/7】SonarQube 代码质量"
+  hosts: sonarqube_group
+  gather_facts: yes
+  roles:
+    - role: sonarqube
+      tags: [sonarqube]
+
+- name: "【阶段 7/7】Jenkins CI/CD"
+  hosts: jenkins_group
+  gather_facts: yes
+  roles:
+    - role: jenkins
+      tags: [jenkins]

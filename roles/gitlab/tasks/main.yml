@@ -1,0 +1,120 @@
+---
+# gitlab — GitLab CE 容器部署
+# 该角色在 gitlab_group 上执行
+# 部署前检查本节点资源是否满足 GitLab 需求
+
+# ============================================================
+# 📋 预检查 — 节点资源 + 端口 + 镜像
+# ============================================================
+- name: "【预检查】GitLab 节点资源检查"
+  assert:
+    that:
+      - ansible_processor_cores | int >= 4
+      - ansible_memtotal_mb | int >= 8192
+      - ( (ansible_mounts | selectattr('mount', 'equalto', '/') | map(attribute='size_available') | first | default(0) | int // 1024 // 1024 // 1024) ) | int >= 100
+    fail_msg: |
+      ❌ GitLab 节点资源不足（最低要求: 4核/8GB RAM/100GB磁盘）
+      当前: {{ ansible_processor_cores }}核 / {{ ansible_memtotal_mb | int // 1024 }}GB / 磁盘不足100GB
+  tags: [preflight, gitlab]
+
+- name: "【预检查】GitLab 端口可用性"
+  shell: "ss -tlnp 2>/dev/null | grep -q ':{{ item }} ' && echo 'occupied' || echo 'free'"
+  loop:
+    - "{{ gitlab.http_port }}"    # 80
+    - "{{ gitlab.https_port }}"   # 443
+    - "{{ gitlab.ssh_port }}"     # 2222
+  register: gl_port_checks
+  changed_when: false
+  tags: [preflight, gitlab]
+
+- name: "【预检查】GitLab 端口冲突告警"
+  vars:
+    occupied_ports: "{{ gl_port_checks.results | selectattr('stdout', 'equalto', 'occupied') | map(attribute='item') | list }}"
+  fail:
+    msg: "❌ GitLab 所需端口被占用: {{ occupied_ports | join(', ') }}，请先停止占用服务"
+  when: occupied_ports | length > 0
+  tags: [preflight, gitlab]
+
+- name: "【预检查】GitLab 镜像是否存在"
+  docker_image_info:
+    name: "{{ gitlab.image }}"
+  register: gl_image_check
+  ignore_errors: yes
+  tags: [preflight, gitlab]
+
+- name: "【预检查】GitLab 镜像状态"
+  debug:
+    msg: "  GitLab 镜像 {{ gitlab.image }}: {{ '✅ 已存在' if gl_image_check.images | default([]) | length > 0 else '🔧 需要拉取' }}"
+  tags: [preflight, gitlab]
+
+# ============================================================
+# 🔧 GitLab 容器部署
+# ============================================================
+- name: 创建 GitLab 数据目录
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ gitlab.volumes.config }}"
+    - "{{ gitlab.volumes.logs }}"
+    - "{{ gitlab.volumes.data }}"
+
+- name: 检查 GitLab 容器状态
+  docker_container_info:
+    name: "{{ gitlab.container_name }}"
+  register: gl_container
+  ignore_errors: yes
+
+- block:
+    - name: 拉取 GitLab 镜像
+      docker_image:
+        name: "{{ gitlab.image }}"
+        source: pull
+        state: present
+
+    - name: 启动 GitLab 容器
+      docker_container:
+        name: "{{ gitlab.container_name }}"
+        image: "{{ gitlab.image }}"
+        state: started
+        restart_policy: always
+        networks:
+          - name: "{{ docker_network_name }}"
+        ports:
+          - "{{ gitlab.http_port }}:80"
+          - "{{ gitlab.https_port }}:443"
+          - "{{ gitlab.ssh_port }}:22"
+        env:
+          GITLAB_OMNIBUS_CONFIG: |
+            external_url 'http://{{ gitlab.hostname }}'
+            gitlab_rails['gitlab_shell_ssh_port'] = {{ gitlab.ssh_port }}
+            gitlab_rails['initial_root_password'] = '{{ gitlab.root_password }}'
+            gitlab_rails['time_zone'] = 'Asia/Shanghai'
+            logging['logrotate_frequency'] = 'daily'
+            logging['logrotate_rotate'] = {{ logrotate_days }}
+            prometheus_monitoring['enable'] = false
+        volumes:
+          - "{{ gitlab.volumes.config }}:/etc/gitlab"
+          - "{{ gitlab.volumes.logs }}:/var/log/gitlab"
+          - "{{ gitlab.volumes.data }}:/var/opt/gitlab"
+  when: not gl_container.exists | default(false)
+
+# ============================================================
+# ✅ 健康检查 — GitLab API
+# ============================================================
+- name: "【健康检查】等待 GitLab 就绪"
+  uri:
+    url: "http://localhost:{{ gitlab.http_port }}/-/health"
+    method: GET
+    status_code: [200, 302]
+  register: gl_health
+  retries: 30
+  delay: 10
+  until: gl_health.status is defined and gl_health.status in [200, 302]
+  changed_when: false
+
+- name: "【健康检查】GitLab 结果"
+  debug:
+    msg: "  ✅ GitLab 运行正常 (http://localhost:{{ gitlab.http_port }})"
+  when: gl_health.status is defined

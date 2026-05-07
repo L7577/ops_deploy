@@ -1,0 +1,41 @@
+// =============================================================
+// Jenkins 插件安装脚本（Ansible 自动生成）
+// =============================================================
+import jenkins.model.Jenkins
+
+def pluginList = [
+{% for plugin in jenkins.plugins_default %}
+    "{{ plugin }}"{% if not loop.last %},{% endif %}
+
+{% endfor %}
+]
+
+def instance = Jenkins.getInstanceOrNull()
+if (instance == null) {
+    println "❌ Jenkins instance not available"
+    return
+}
+def pluginManager = instance.getPluginManager()
+def updateCenter = instance.getUpdateCenter()
+updateCenter.updateAllSites()
+
+pluginList.each { pluginName ->
+    if (pluginManager.getPlugin(pluginName) == null) {
+        println "📦 Installing plugin: ${pluginName}"
+        def plugin = updateCenter.getPlugin(pluginName)
+        if (plugin != null) {
+            def installFuture = plugin.deploy(true)
+            while (!installFuture.isDone()) {
+                Thread.sleep(3000)
+            }
+            println "✅ Plugin installed: ${pluginName}"
+        } else {
+            println "⚠️  Plugin not found in update center: ${pluginName}"
+        }
+    } else {
+        println "✅ Plugin already installed: ${pluginName}"
+    }
+}
+
+instance.save()
+println "🎉 All plugins processed"

@@ -1,0 +1,40 @@
+---
+# ==================================================================
+# 主机清单 — 支持单机/多机部署
+#
+# 单机部署（默认）：所有服务部署在同一台机器上
+# 多机部署：将各组下的 hosts 改为不同机器地址即可
+#
+# 示例 - GitLab 独立部署：
+#   gitlab_group:
+#     hosts:
+#       gitlab-node:
+#         ansible_host: 10.0.1.10
+# ==================================================================
+all:
+  children:
+    # ---- 服务分组 ----
+    # 各组可独立指定主机，实现多机分布部署
+    gitlab_group:
+      hosts:
+        devops-server:                    # ← 改为其他机器即可分离部署
+    postgres_group:
+      hosts:
+        devops-server:
+    sonarqube_group:
+      hosts:
+        devops-server:
+    jenkins_group:
+      hosts:
+        devops-server:
+    registry_group:
+      hosts:
+        devops-server:
+
+  # ---------- 主机具体配置 ----------
+  hosts:
+    devops-server:
+      ansible_connection: local
+      ansible_host: 127.0.0.1
+  vars:
+    ansible_python_interpreter: /usr/bin/python3

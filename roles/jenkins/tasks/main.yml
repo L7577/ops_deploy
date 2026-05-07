@@ -1,0 +1,140 @@
+---
+# jenkins — Jenkins 容器部署 + JCasC
+# 该角色在 jenkins_group 上执行
+# 部署前检查本节点资源是否满足 Jenkins 需求
+
+# ============================================================
+# 📋 预检查 — 节点资源 + 端口 + 镜像
+# ============================================================
+- name: "【预检查】Jenkins 节点资源检查"
+  assert:
+    that:
+      - ansible_processor_cores | int >= 2
+      - ansible_memtotal_mb | int >= 4096
+      - ( (ansible_mounts | selectattr('mount', 'equalto', '/') | map(attribute='size_available') | first | default(0) | int // 1024 // 1024 // 1024) ) | int >= 50
+    fail_msg: |
+      ❌ Jenkins 节点资源不足（最低要求: 2核/4GB RAM/50GB磁盘）
+      当前: {{ ansible_processor_cores }}核 / {{ ansible_memtotal_mb | int // 1024 }}GB / 磁盘不足50GB
+  tags: [preflight, jenkins]
+
+- name: "【预检查】Jenkins 端口可用性"
+  shell: "ss -tlnp 2>/dev/null | grep -q ':{{ item }} ' && echo 'occupied' || echo 'free'"
+  loop:
+    - "{{ jenkins.port }}"       # 8080
+    - "{{ jenkins.agent_port }}" # 50000
+  register: jk_port_checks
+  changed_when: false
+  tags: [preflight, jenkins]
+
+- name: "【预检查】Jenkins 端口冲突告警"
+  vars:
+    occupied_ports: "{{ jk_port_checks.results | selectattr('stdout', 'equalto', 'occupied') | map(attribute='item') | list }}"
+  fail:
+    msg: "❌ Jenkins 所需端口被占用: {{ occupied_ports | join(', ') }}，请先停止占用服务"
+  when: occupied_ports | length > 0
+  tags: [preflight, jenkins]
+
+- name: "【预检查】Jenkins 镜像是否存在"
+  docker_image_info:
+    name: "{{ jenkins.image }}"
+  register: jk_image_check
+  ignore_errors: yes
+  tags: [preflight, jenkins]
+
+- name: "【预检查】Jenkins 镜像状态"
+  debug:
+    msg: "  Jenkins 镜像 {{ jenkins.image }}: {{ '✅ 已存在' if jk_image_check.images | default([]) | length > 0 else '🔧 需要拉取' }}"
+  tags: [preflight, jenkins]
+
+# ============================================================
+# 🔧 Jenkins 容器部署
+# ============================================================
+- name: 创建 Jenkins 配置目录
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ jenkins.volume }}"
+    - "{{ jenkins.volume }}/casc_configs"
+    - "{{ jenkins.volume }}/init.groovy.d"
+
+- name: 生成 Jenkins 配置文件
+  template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "0644"
+  loop:
+    - { src: jenkins-casc.yml.j2, dest: "{{ jenkins.volume }}/casc_configs/jenkins-casc.yml" }
+    - { src: plugins.groovy.j2, dest: "{{ jenkins.volume }}/init.groovy.d/plugins.groovy" }
+
+- name: 检查 Jenkins 容器状态
+  docker_container_info:
+    name: "{{ jenkins.container_name }}"
+  register: jk_container
+  ignore_errors: yes
+
+- block:
+    - name: 拉取 Jenkins 镜像
+      docker_image:
+        name: "{{ jenkins.image }}"
+        source: pull
+        state: present
+
+    - name: 获取 Docker 组 GID
+      command: "getent group docker | cut -d: -f3"
+      register: docker_gid
+      changed_when: false
+      failed_when: false
+
+    - name: 获取 Docker 二进制路径
+      command: "which docker"
+      register: docker_bin_path
+      changed_when: false
+      failed_when: false
+
+    - name: 设置 Jenkins 挂载和组参数
+      set_fact:
+        jenkins_docker_gid: "{{ docker_gid.stdout | default('999', true) }}"
+        jenkins_docker_bin: "{{ docker_bin_path.stdout | default('/usr/bin/docker', true) }}"
+
+    - name: 启动 Jenkins 容器
+      docker_container:
+        name: "{{ jenkins.container_name }}"
+        image: "{{ jenkins.image }}"
+        state: started
+        restart_policy: always
+        networks:
+          - name: "{{ docker_network_name }}"
+        ports:
+          - "{{ jenkins.port }}:8080"
+          - "{{ jenkins.agent_port }}:50000"
+        env:
+          JAVA_OPTS: "-Djenkins.install.runSetupWizard=false -Djenkins.security.UpdateSiteWarningsConfiguration=false"
+          CASC_JENKINS_CONFIG: "/var/jenkins_home/casc_configs/jenkins-casc.yml"
+          JENKINS_ADMIN_ID: "{{ jenkins.admin_username }}"
+          JENKINS_ADMIN_PASSWORD: "{{ jenkins.admin_password }}"
+          JENKINS_SLAVE_AGENT_PORT: "{{ jenkins.agent_port }}"
+        volumes:
+          - "{{ jenkins.volume }}:/var/jenkins_home"
+          - /var/run/docker.sock:/var/run/docker.sock
+          - "{{ jenkins_docker_bin }}:/usr/bin/docker:ro"
+        groups:
+          - "{{ jenkins_docker_gid }}"
+  when: not jk_container.exists | default(false)
+
+# ============================================================
+# ✅ 健康检查 — Jenkins API
+# ============================================================
+- name: "【健康检查】验证 Jenkins API"
+  uri:
+    url: "http://localhost:{{ jenkins.port }}/login"
+    method: GET
+    status_code: [200, 403]
+  register: jk_health
+  changed_when: false
+
+- name: "【健康检查】Jenkins 结果"
+  debug:
+    msg: "  ✅ Jenkins 运行正常 (http://localhost:{{ jenkins.port }})"
+  when: jk_health.status is defined

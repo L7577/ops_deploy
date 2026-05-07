@@ -1,0 +1,84 @@
+---
+# ==================================================================
+# 全局配置 — 唯一配置源
+# ⚠️  所有密码请直接修改下方对应字段（标记了 ← 修改 的行）
+# ==================================================================
+
+# ---------- 基本路径 ----------
+data_root: /data
+
+# ---------- Docker ----------
+docker_network_name: devops_network
+docker_network_subnet: 172.20.0.0/16
+
+# ---------- PostgreSQL 连接（多机部署用）----------
+# 单机部署：不用设置，自动使用容器名连接
+# 多机部署：设置为 PostgreSQL 所在节点的 IP 地址
+# postgres_host: "10.0.1.11"
+
+# ---------- GitLab ----------
+gitlab:
+  container_name: gitlab
+  image: "gitlab/gitlab-ce:17.3.0-ce.0"
+  hostname: "{{ ansible_default_ipv4.address }}"
+  http_port: 80
+  https_port: 443
+  ssh_port: 2222
+  root_email: "admin@devops.local"
+  root_password: "changeme-gitlab-password"           # ← 修改此密码
+  volumes:
+    config: "{{ data_root }}/gitlab/config"
+    logs: "{{ data_root }}/gitlab/logs"
+    data: "{{ data_root }}/gitlab/data"
+
+# ---------- PostgreSQL (For SonarQube) ----------
+postgres:
+  image: "postgres:15-alpine"
+  container_name: devops-postgres
+  port: 5432
+  user: sonar
+  password: "changeme-postgres-password"              # ← 修改此密码
+  database: sonarqube
+  volume: "{{ data_root }}/postgres"
+
+# ---------- SonarQube ----------
+sonarqube:
+  image: "sonarqube:10.6.0-community"
+  container_name: devops-sonarqube
+  port: 9000
+  admin_username: admin
+  admin_password: "changeme-sonarqube-password"       # ← 修改此密码
+  admin_old_password: admin
+  volume: "{{ data_root }}/sonarqube"
+
+# ---------- Jenkins ----------
+jenkins:
+  image: "jenkins/jenkins:2.479.1-lts-jdk17"
+  container_name: devops-jenkins
+  port: 8080
+  agent_port: 50000
+  admin_username: admin
+  admin_password: "changeme-jenkins-password"          # ← 修改此密码
+  volume: "{{ data_root }}/jenkins"
+  plugins_default:
+    - git
+    - workflow-aggregator
+    - docker-workflow
+    - sonar
+    - kubernetes
+    - blueocean
+    - credentials-binding
+    - configuration-as-code
+
+# ---------- Docker Registry ----------
+registry:
+  image: "registry:2.8"
+  container_name: devops-registry
+  port: 5000
+  http_secret: "changeme-registry-secret"             # ← 修改此密钥
+  auth_username: devops
+  auth_password: "changeme-registry-password"          # ← 修改此密码
+  volume: "{{ data_root }}/registry"
+
+# ---------- 日志 ----------
+logrotate_days: 30

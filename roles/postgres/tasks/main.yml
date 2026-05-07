@@ -1,0 +1,103 @@
+---
+# postgres — PostgreSQL 容器部署
+# 该角色在 postgres_group 上执行
+# 部署前检查本节点资源是否满足 PostgreSQL 需求
+
+# ============================================================
+# 📋 预检查 — 节点资源 + 端口 + 镜像
+# ============================================================
+- name: "【预检查】PostgreSQL 节点资源检查"
+  assert:
+    that:
+      - ansible_processor_cores | int >= 1
+      - ansible_memtotal_mb | int >= 2048
+      - ( (ansible_mounts | selectattr('mount', 'equalto', '/') | map(attribute='size_available') | first | default(0) | int // 1024 // 1024 // 1024) ) | int >= 20
+    fail_msg: |
+      ❌ PostgreSQL 节点资源不足（最低要求: 1核/2GB RAM/20GB磁盘）
+      当前: {{ ansible_processor_cores }}核 / {{ ansible_memtotal_mb | int // 1024 }}GB / 磁盘不足20GB
+  tags: [preflight, postgres]
+
+- name: "【预检查】PostgreSQL 端口可用性"
+  shell: "ss -tlnp 2>/dev/null | grep -q ':{{ postgres.port }} ' && echo 'occupied' || echo 'free'"
+  register: pg_port_check
+  changed_when: false
+  tags: [preflight, postgres]
+
+- name: "【预检查】PostgreSQL 端口冲突告警"
+  fail:
+    msg: "❌ PostgreSQL 端口 {{ postgres.port }} 被占用，请先停止占用服务"
+  when: pg_port_check.stdout == 'occupied'
+  tags: [preflight, postgres]
+
+- name: "【预检查】PostgreSQL 镜像是否存在"
+  docker_image_info:
+    name: "{{ postgres.image }}"
+  register: pg_image_check
+  ignore_errors: yes
+  tags: [preflight, postgres]
+
+- name: "【预检查】PostgreSQL 镜像状态"
+  debug:
+    msg: "  PostgreSQL 镜像 {{ postgres.image }}: {{ '✅ 已存在' if pg_image_check.images | default([]) | length > 0 else '🔧 需要拉取' }}"
+  tags: [preflight, postgres]
+
+# ============================================================
+# 🔧 PostgreSQL 容器部署
+# ============================================================
+- name: 创建 PostgreSQL 数据目录
+  file:
+    path: "{{ postgres.volume }}"
+    state: directory
+    mode: "0755"
+
+- name: 检查 PostgreSQL 容器状态
+  docker_container_info:
+    name: "{{ postgres.container_name }}"
+  register: pg_container
+  ignore_errors: yes
+
+- block:
+    - name: 拉取 PostgreSQL 镜像
+      docker_image:
+        name: "{{ postgres.image }}"
+        source: pull
+        state: present
+
+    - name: 启动 PostgreSQL 容器
+      docker_container:
+        name: "{{ postgres.container_name }}"
+        image: "{{ postgres.image }}"
+        state: started
+        restart_policy: always
+        networks:
+          - name: "{{ docker_network_name }}"
+        ports:
+          - "{{ postgres.port }}:5432"
+        env:
+          POSTGRES_USER: "{{ postgres.user }}"
+          POSTGRES_PASSWORD: "{{ postgres.password }}"
+          POSTGRES_DB: "{{ postgres.database }}"
+        volumes:
+          - "{{ postgres.volume }}:/var/lib/postgresql/data"
+  when: not pg_container.exists | default(false)
+
+- name: 等待 PostgreSQL 就绪
+  command: "docker exec {{ postgres.container_name }} pg_isready -U {{ postgres.user }}"
+  register: pg_ready
+  until: pg_ready is success
+  retries: 15
+  delay: 3
+  changed_when: false
+
+# ============================================================
+# ✅ 健康检查 — PostgreSQL 连接验证
+# ============================================================
+- name: "【健康检查】验证 PostgreSQL 连接"
+  command: "docker exec {{ postgres.container_name }} pg_isready -U {{ postgres.user }}"
+  register: pg_health
+  changed_when: false
+
+- name: "【健康检查】PostgreSQL 结果"
+  debug:
+    msg: "  ✅ PostgreSQL 运行正常 (端口 {{ postgres.port }})"
+  when: pg_health is success

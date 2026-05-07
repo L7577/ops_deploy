@@ -1,0 +1,165 @@
+---
+# sonarqube — SonarQube 容器部署 + 密码初始化
+# 该角色在 sonarqube_group 上执行
+# 部署前检查本节点资源是否满足 SonarQube 需求
+
+# ============================================================
+# 📋 预检查 — 节点资源 + 端口 + 镜像
+# ============================================================
+- name: "【预检查】SonarQube 节点资源检查"
+  assert:
+    that:
+      - ansible_processor_cores | int >= 2
+      - ansible_memtotal_mb | int >= 4096
+      - ( (ansible_mounts | selectattr('mount', 'equalto', '/') | map(attribute='size_available') | first | default(0) | int // 1024 // 1024 // 1024) ) | int >= 20
+    fail_msg: |
+      ❌ SonarQube 节点资源不足（最低要求: 2核/4GB RAM/20GB磁盘）
+      当前: {{ ansible_processor_cores }}核 / {{ ansible_memtotal_mb | int // 1024 }}GB / 磁盘不足20GB
+  tags: [preflight, sonarqube]
+
+- name: "【预检查】SonarQube 端口可用性"
+  shell: "ss -tlnp 2>/dev/null | grep -q ':{{ sonarqube.port }} ' && echo 'occupied' || echo 'free'"
+  register: sq_port_check
+  changed_when: false
+  tags: [preflight, sonarqube]
+
+- name: "【预检查】SonarQube 端口冲突告警"
+  fail:
+    msg: "❌ SonarQube 端口 {{ sonarqube.port }} 被占用，请先停止占用服务"
+  when: sq_port_check.stdout == 'occupied'
+  tags: [preflight, sonarqube]
+
+- name: "【预检查】SonarQube 镜像是否存在"
+  docker_image_info:
+    name: "{{ sonarqube.image }}"
+  register: sq_image_check
+  ignore_errors: yes
+  tags: [preflight, sonarqube]
+
+- name: "【预检查】SonarQube 镜像状态"
+  debug:
+    msg: "  SonarQube 镜像 {{ sonarqube.image }}: {{ '✅ 已存在' if sq_image_check.images | default([]) | length > 0 else '🔧 需要拉取' }}"
+  tags: [preflight, sonarqube]
+
+# ============================================================
+# 🔧 系统参数设置（SonarQube/ES 必需）
+# ============================================================
+- name: 设置系统参数优化（SonarQube/ES 必需）
+  sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    reload: yes
+  loop:
+    - { key: vm.max_map_count, value: "262144" }
+    - { key: net.core.somaxconn, value: "1024" }
+    - { key: fs.file-max, value: "65536" }
+
+# ============================================================
+# 🔧 SonarQube 容器部署
+# ============================================================
+- name: 创建 SonarQube 数据目录
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ sonarqube.volume }}"
+    - "{{ sonarqube.volume }}/extensions"
+
+- name: 检查 SonarQube 容器状态
+  docker_container_info:
+    name: "{{ sonarqube.container_name }}"
+  register: sq_container
+  ignore_errors: yes
+
+- block:
+    - name: 拉取 SonarQube 镜像
+      docker_image:
+        name: "{{ sonarqube.image }}"
+        source: pull
+        state: present
+
+    - name: 启动 SonarQube 容器
+      docker_container:
+        name: "{{ sonarqube.container_name }}"
+        image: "{{ sonarqube.image }}"
+        state: started
+        restart_policy: always
+        networks:
+          - name: "{{ docker_network_name }}"
+        ports:
+          - "{{ sonarqube.port }}:9000"
+        env:
+          # PostgreSQL 连接：单机用容器名，多机用 postgres_host IP
+          SONAR_JDBC_URL: "jdbc:postgresql://{{ postgres_host | default(postgres.container_name) }}:5432/{{ postgres.database }}"
+          SONAR_JDBC_USERNAME: "{{ postgres.user }}"
+          SONAR_JDBC_PASSWORD: "{{ postgres.password }}"
+          SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+          SONAR_FORCEAUTHENTICATION: "true"
+          SONAR_LOG_LEVEL: "WARN"
+          SONAR_SEARCH_JAVAADDITIONALOPTS: "-Dnode.store.allow_mmapfs=false"
+          SONAR_TELEMETRY_ENABLE: "false"
+        volumes:
+          - "{{ sonarqube.volume }}/data:/opt/sonarqube/data"
+          - "{{ sonarqube.volume }}/extensions:/opt/sonarqube/extensions"
+          - "{{ sonarqube.volume }}/logs:/opt/sonarqube/logs"
+        ulimits:
+          - "nofile=131072:131072"
+  when: not sq_container.exists | default(false)
+
+- name: 等待 SonarQube API 就绪
+  uri:
+    url: "http://localhost:{{ sonarqube.port }}/api/system/health"
+    method: GET
+    status_code: 200
+  register: sq_api
+  until: sq_api.status == 200
+  retries: 30
+  delay: 10
+  changed_when: false
+
+- name: 检查并重置 admin 密码（幂等）
+  block:
+    - name: 检查密码是否已修改
+      uri:
+        url: "http://localhost:{{ sonarqube.port }}/api/authentication/validate"
+        method: POST
+        user: "{{ sonarqube.admin_username }}"
+        password: "{{ sonarqube.admin_password }}"
+        force_basic_auth: yes
+        status_code: [200, 401]
+      register: auth_check
+      changed_when: false
+
+    - name: 重置 SonarQube admin 密码
+      uri:
+        url: "http://localhost:{{ sonarqube.port }}/api/users/change_password"
+        method: POST
+        user: "{{ sonarqube.admin_username }}"
+        password: "{{ sonarqube.admin_old_password }}"
+        force_basic_auth: yes
+        body: "login={{ sonarqube.admin_username }}&password={{ sonarqube.admin_password }}&previousPassword={{ sonarqube.admin_old_password }}"
+        headers:
+          Content-Type: "application/x-www-form-urlencoded"
+        status_code: [200, 204]
+      failed_when: false
+      when:
+        - auth_check.status == 401
+
+
+# ============================================================
+# ✅ 健康检查 — SonarQube API
+# ============================================================
+- name: "【健康检查】验证 SonarQube API"
+  uri:
+    url: "http://localhost:{{ sonarqube.port }}/api/system/health"
+    method: GET
+    status_code: 200
+  register: sq_health
+  changed_when: false
+
+- name: "【健康检查】SonarQube 结果"
+  debug:
+    msg: "  ✅ SonarQube 运行正常 (http://localhost:{{ sonarqube.port }})"
+  when: sq_health is defined and sq_health.status is defined and sq_health.status == 200

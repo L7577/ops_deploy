@@ -1,0 +1,67 @@
+# =============================================================
+# Jenkins Configuration as Code (JCasC)
+# 由 Ansible 自动生成 — 不要手动编辑
+# 注意：密码通过环境变量 JENKINS_ADMIN_ID / JENKINS_ADMIN_PASSWORD 传入
+#       Registry 凭据通过 Ansible 变量注入，不硬编码
+# =============================================================
+jenkins:
+  systemMessage: "DevOps CI/CD Pipeline - Managed by Ansible IaC"
+  numExecutors: 2
+  mode: NORMAL
+  scmCheckoutRetryCount: 3
+  labelString: "docker linux"
+  authorizationStrategy:
+    loggedInUsersCanDoAnything:
+      allowAnonymousRead: false
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: "${JENKINS_ADMIN_ID}"
+          password: "${JENKINS_ADMIN_PASSWORD}"
+  crumbIssuer:
+    standard:
+      excludeClientIPFromCrumb: true
+  remotingSecurity:
+    enabled: true
+
+tool:
+  git:
+    installations:
+      - name: Default
+        home: /usr/bin/git
+  dockerTool:
+    installations:
+      - name: docker
+        home: /usr/bin/docker
+
+unclassified:
+  location:
+    url: "http://localhost:{{ jenkins.port }}"
+  mailer:
+    charset: UTF-8
+  buildDiscarders:
+    configuredBuildDiscarders:
+      - strategy: "daysToKeep"
+        daysToKeepStr: "30"
+  # SonarQube 配置（部署完成后手动配置 token）
+  # sonarGlobalConfiguration:
+  #   installations:
+  #     - name: "SonarQube"
+  #       serverUrl: "http://sonarqube:9000"
+
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          - usernamePassword:
+              scope: GLOBAL
+              id: "docker-registry"
+              username: "{{ registry.auth_username }}"
+              password: "{{ registry.auth_password }}"
+              description: "Docker Registry Credentials"
+          - string:
+              scope: GLOBAL
+              id: "registry-url"
+              secret: "http://localhost:5000"
+              description: "Docker Registry URL"
